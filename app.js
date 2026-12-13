@@ -153,7 +153,7 @@ async function sendBackendSave(project, confirmEmptyContent = false, generation)
   });
   backendSavePromises.set(project.id, pendingSave);
   try {
-    await pendingSave;
+    return await pendingSave;
   } finally {
     if (backendSavePromises.get(project.id) === pendingSave) backendSavePromises.delete(project.id);
   }
