@@ -9,6 +9,11 @@ let activeWorkspaceTable = null;
 let activeWorkspaceRows = [];
 let editingWorkspaceRowId = null;
 let importAsNewWorkspaceTable = false;
+let activeCustomSiteId = null;
+let activeCustomTables = [];
+let activeCustomTable = null;
+let activeCustomTab = 'browse';
+let editingCustomRowId = null;
 let backendEnabled = false;
 let csrfToken = null;
 let backendUser = null;
@@ -127,6 +132,7 @@ function projectSaveSnapshot(project) {
     brief: project.brief,
     builderPages: normalizedBuilderPages(project),
     builderTheme: project.builderTheme,
+    builderAnimation: project.builderAnimation || 'auto',
     siteSettings: project.siteSettings
   }));
 }
@@ -136,7 +142,7 @@ async function sendBackendSave(project, confirmEmptyContent = false, generation)
     client: project.client,
     type: project.type,
     brief: project.brief,
-    content: { builderPages: project.builderPages, builderTheme: project.builderTheme, siteSettings: project.siteSettings },
+    content: { builderPages: project.builderPages, builderTheme: project.builderTheme, builderAnimation: project.builderAnimation || 'auto', siteSettings: project.siteSettings },
     ...(confirmEmptyContent ? { confirmEmptyContent: true } : {})
   };
   const previousSave = backendSavePromises.get(project.id) || Promise.resolve();
@@ -206,6 +212,7 @@ async function reloadSavedProject(projectId) {
       $('#siteTitle').value = refreshedProject.siteSettings?.title || refreshedProject.name;
       $('#siteDescription').value = refreshedProject.siteSettings?.description || refreshedProject.brief || '';
       $('#siteAccent').value = refreshedProject.siteSettings?.accent || '#d8f36b';
+      $('#siteAnimation').value = refreshedProject.builderAnimation || 'auto';
       $('#canvasSlug').textContent = refreshedProject.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || 'your-site';
       renderAll();
       renderPageTabs();
@@ -264,12 +271,53 @@ async function hydrateBackend() {
 function showToast(message) { $('#toastMessage').textContent = message; $('#toast').classList.add('show'); setTimeout(() => $('#toast').classList.remove('show'), 2600); }
 function clearFieldErrors(form) { form?.querySelectorAll('.field-error').forEach((note) => note.remove()); form?.querySelectorAll('.input-error').forEach((field) => field.classList.remove('input-error')); }
 function showFieldError(field, message) { if (!field) return; field.classList.add('input-error'); const note = document.createElement('p'); note.className = 'field-error'; note.textContent = message; field.insertAdjacentElement('afterend', note); }
-function validateClientForm(form) { form.noValidate = true; clearFieldErrors(form); let valid = true; form.querySelectorAll('input, select, textarea').forEach((field) => { const value = String(field.value || '').trim(); const minimum = Number(field.dataset.minlength || 0); const maximum = Number(field.dataset.maxlength || 0); let message = ''; if (field.dataset.required === 'true' && !value) message = 'This field is required.'; else if (field.dataset.validation === 'email' && value && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) message = 'Enter a valid email address.'; else if (minimum > 0 && value.length < minimum) message = `Enter at least ${minimum} characters.`; else if (maximum > 0 && value.length > maximum) message = `Use no more than ${maximum} characters.`; if (message) { valid = false; showFieldError(field, message); } }); return valid; }
+const strengthInputSelector = '#registerForm input[name="password"], #passwordResetFields input[name="newPassword"], #changePasswordForm input[name="newPassword"]';
+function passwordStrength(password) {
+  if (!password) return { level: 'empty', label: 'Use at least 8 characters; add a mix for more strength.' };
+  const variety = [
+    /[a-z]/.test(password),
+    /[A-Z]/.test(password),
+    /\d/.test(password),
+    /[^A-Za-z0-9]/.test(password)
+  ].filter(Boolean).length;
+  if (password.length >= 12 && variety >= 3) return { level: 'strong', label: 'Strong password' };
+  if (password.length >= 8 && variety >= 2) return { level: 'medium', label: 'Medium password' };
+  return { level: 'weak', label: 'Weak password' };
+}
+function attachPasswordStrength(input) {
+  if (!input || input.dataset.strengthMonitor) return;
+  input.dataset.strengthMonitor = 'true';
+  const indicator = document.createElement('div');
+  indicator.className = 'password-strength';
+  indicator.dataset.strength = 'empty';
+  indicator.innerHTML = '<div class="password-strength-feedback"><span class="password-strength-check" aria-hidden="true">✓</span><span class="password-strength-label" aria-live="polite">Use at least 8 characters; add a mix for more strength.</span></div>';
+  const label = input.closest('label');
+  if (label) label.insertAdjacentElement('afterend', indicator);
+  else input.insertAdjacentElement('afterend', indicator);
+  const check = indicator.querySelector('.password-strength-check');
+  input.addEventListener('input', () => {
+    const result = passwordStrength(input.value);
+    indicator.dataset.strength = result.level;
+    indicator.querySelector('.password-strength-label').textContent = result.label;
+    if (result.level !== 'empty' && typeof check.animate === 'function' && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      check.animate(
+        [{ opacity: 0, transform: 'scale(.55)' }, { opacity: 1, transform: 'scale(1)' }],
+        { duration: 260, easing: 'cubic-bezier(.2,.8,.25,1)' }
+      );
+    }
+  });
+}
+function setupPasswordStrength(root = document) {
+  if (root.matches?.(strengthInputSelector)) attachPasswordStrength(root);
+  root.querySelectorAll(strengthInputSelector).forEach(attachPasswordStrength);
+}
+function validateClientForm(form) { form.noValidate = true; clearFieldErrors(form); let valid = true; form.querySelectorAll('input, select, textarea').forEach((field) => { if (field.disabled) return; const value = String(field.value || '').trim(); const minimum = Number(field.dataset.minlength || 0); const maximum = Number(field.dataset.maxlength || 0); let message = ''; if (field.dataset.required === 'true' && !value) message = 'This field is required.'; else if (field.dataset.validation === 'email' && value && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) message = 'Enter a valid email address.'; else if (minimum > 0 && value.length < minimum) message = `Enter at least ${minimum} characters.`; else if (maximum > 0 && value.length > maximum) message = `Use no more than ${maximum} characters.`; if (message) { valid = false; showFieldError(field, message); } }); return valid; }
 function removeNativeValidation(root = document) { if (root.matches?.('form')) root.noValidate = true; root.querySelectorAll('form').forEach((form) => { form.noValidate = true; }); root.querySelectorAll('input, select, textarea').forEach((field) => { if (field.hasAttribute('required')) field.dataset.required = 'true'; if (field.hasAttribute('minlength')) field.dataset.minlength = field.getAttribute('minlength'); if (field.hasAttribute('maxlength')) field.dataset.maxlength = field.getAttribute('maxlength'); if (field.getAttribute('type') === 'email') { field.dataset.validation = 'email'; field.setAttribute('type', 'text'); } field.removeAttribute('required'); field.removeAttribute('minlength'); field.removeAttribute('maxlength'); }); }
 function showFormError(form, message) { if (!form) return; let note = form.querySelector('.form-error'); if (!note) { note = document.createElement('p'); note.className = 'form-error'; form.appendChild(note); } note.textContent = message; note.hidden = false; }
 function clearFormError(form) { const note = form?.querySelector('.form-error'); if (note) { note.textContent = ''; note.hidden = true; } }
 removeNativeValidation();
-new MutationObserver((mutations) => mutations.forEach((mutation) => mutation.addedNodes.forEach((node) => { if (node.nodeType === Node.ELEMENT_NODE) removeNativeValidation(node); }))).observe(document.body, { childList: true, subtree: true });
+setupPasswordStrength();
+new MutationObserver((mutations) => mutations.forEach((mutation) => mutation.addedNodes.forEach((node) => { if (node.nodeType === Node.ELEMENT_NODE) { removeNativeValidation(node); setupPasswordStrength(node); } }))).observe(document.body, { childList: true, subtree: true });
 document.addEventListener('submit', (event) => { const form = event.target; if (!(form instanceof HTMLFormElement)) return; if (!validateClientForm(form)) { event.preventDefault(); event.stopImmediatePropagation(); return; } if (form.id === 'registerForm' && form.elements.password?.value !== form.elements.confirmPassword?.value) { showFieldError(form.elements.confirmPassword, 'Passwords do not match.'); event.preventDefault(); event.stopImmediatePropagation(); } }, true);
 function statusClass(status) { return status === 'Live' ? 'live' : status === 'Needs review' ? 'review' : 'in-progress'; }
 function renderDashboardMetrics() {
@@ -369,6 +417,10 @@ async function openWorkspaceDatabase(databaseId) {
     if (!selected) throw new Error('Database not found. Refresh the database list and try again.');
     const result = await apiRequest(`/api/data/databases/${databaseId}/tables`);
     activeWorkspaceDatabase = selected;
+    activeCustomSiteId = Number(selected.project_id);
+    $('#customDatabaseManager').hidden = false;
+    $('#customDatabaseInfo').textContent = `${selected.project_name} · safe, row-based project tables`;
+    await loadCustomDatabaseTables();
     activeWorkspaceTables = result.tables;
     activeWorkspaceTable = null;
     editingWorkspaceRowId = null;
@@ -386,6 +438,88 @@ async function openWorkspaceDatabase(databaseId) {
     showToast(error.message);
   }
 }
+async function loadCustomDatabaseTables() {
+  if (!activeCustomSiteId) return;
+  try {
+    const result = await apiRequest(`/api/sites/${activeCustomSiteId}/tables`);
+    activeCustomTables = result.tables;
+    $('#customDatabaseTables').innerHTML = activeCustomTables.length
+      ? activeCustomTables.map((table) => `<button class="outline-button database-manager-table" data-custom-table-id="${Number(table.id)}">${escapeHtml(table.table_name)}</button>`).join('')
+      : '<p class="database-empty">No project tables yet.</p>';
+    $$('.database-manager-table').forEach((button) => button.addEventListener('click', () => openCustomDatabaseTable(Number(button.dataset.customTableId))));
+    if (activeCustomTables.length) await openCustomDatabaseTable(Number(activeCustomTables[0].id));
+    else {
+      activeCustomTable = null;
+      $('#customDatabaseRowsHead').innerHTML = '';
+      $('#customDatabaseRowsBody').innerHTML = '<tr><td>Create a table to start adding rows.</td></tr>';
+      $('#customDatabaseColumns').innerHTML = '';
+    }
+  } catch (error) {
+    showToast(error.message);
+  }
+}
+
+async function openCustomDatabaseTable(tableId) {
+  const table = activeCustomTables.find((item) => Number(item.id) === tableId);
+  if (!table) return;
+  activeCustomTable = table;
+  editingCustomRowId = null;
+  $$('.database-manager-table').forEach((button) => button.classList.toggle('active', Number(button.dataset.customTableId) === tableId));
+  await loadCustomDatabaseRows();
+  renderCustomDatabaseStructure();
+}
+
+async function loadCustomDatabaseRows() {
+  if (!activeCustomTable) return;
+  try {
+    const result = await apiRequest(`/api/sites/${activeCustomSiteId}/tables/${activeCustomTable.id}/rows?page=1&limit=100`);
+    $('#customDatabaseRowsHead').innerHTML = `<tr><th>ID</th>${activeCustomTable.columns.map((column) => `<th>${escapeHtml(column.column_name)}</th>`).join('')}<th></th></tr>`;
+    $('#customDatabaseRowsBody').innerHTML = result.rows.length
+      ? result.rows.map((row) => `<tr><td>${Number(row.id)}</td>${activeCustomTable.columns.map((column) => `<td>${escapeHtml(row.row_data[column.column_name] ?? '')}</td>`).join('')}<td><button class="outline-button edit-custom-row" data-row-id="${Number(row.id)}">Edit</button> <button class="outline-button delete-custom-row" data-row-id="${Number(row.id)}">Delete</button></td></tr>`).join('')
+      : `<tr><td colspan="${activeCustomTable.columns.length + 2}">No rows yet.</td></tr>`;
+    $('#customDatabaseRowForm').innerHTML = `${activeCustomTable.columns.map((column) => {
+      const type = column.data_type === 'NUMBER' ? 'number' : column.data_type === 'DATE' ? 'date' : column.data_type === 'IMAGE_URL' ? 'url' : 'text';
+      return `<label>${escapeHtml(column.column_name)}<input name="${escapeHtml(column.column_name)}" type="${type}" ${column.is_required ? 'required' : ''} /></label>`;
+    }).join('')}<button class="primary-button" type="submit">${editingCustomRowId ? 'Save changes' : '＋ Add row'}</button>`;
+    $$('.edit-custom-row').forEach((button) => button.addEventListener('click', () => {
+      const row = result.rows.find((item) => Number(item.id) === Number(button.dataset.rowId));
+      if (!row) return;
+      editingCustomRowId = Number(row.id);
+      activeCustomTable.columns.forEach((column) => {
+        const input = $('#customDatabaseRowForm').elements.namedItem(column.column_name);
+        if (input) input.value = row.row_data[column.column_name] ?? '';
+      });
+      $('#customDatabaseRowForm button[type="submit"]').textContent = 'Save changes';
+    }));
+    $$('.delete-custom-row').forEach((button) => button.addEventListener('click', async () => {
+      try {
+        await apiRequest(`/api/sites/${activeCustomSiteId}/tables/${activeCustomTable.id}/rows/${Number(button.dataset.rowId)}`, { method: 'DELETE' });
+        await loadCustomDatabaseRows();
+        showToast('Row deleted.');
+      } catch (error) { showToast(error.message); }
+    }));
+  } catch (error) {
+    showToast(error.message);
+  }
+}
+
+function renderCustomDatabaseStructure() {
+  if (!activeCustomTable) return;
+  $('#customDatabaseColumns').innerHTML = activeCustomTable.columns.map((column) => `
+    <div class="database-structure-row">
+      <strong>${escapeHtml(column.column_name)}</strong><span>${escapeHtml(column.data_type)}</span>
+      <span>${column.is_required ? 'Required' : 'Optional'}</span>
+      <button class="outline-button delete-custom-column" data-column-id="${Number(column.id)}">Delete</button>
+    </div>`).join('');
+  $$('.delete-custom-column').forEach((button) => button.addEventListener('click', async () => {
+    try {
+      await apiRequest(`/api/sites/${activeCustomSiteId}/tables/${activeCustomTable.id}/columns/${Number(button.dataset.columnId)}`, { method: 'DELETE' });
+      await loadCustomDatabaseTables();
+      showToast('Column deleted.');
+    } catch (error) { showToast(error.message); }
+  }));
+}
+
 async function openWorkspaceTable(tableId) {
   try {
     const result = await apiRequest(`/api/data/tables/${tableId}/rows`);
@@ -427,11 +561,22 @@ async function openWorkspaceTable(tableId) {
 function renderAll() { renderProjects(); renderActivity(); renderConnections(); renderDashboardMetrics(); renderLeads(); }
 function openModal(id) { $(id).classList.add('open'); }
 function closeModal(id) { $(id).classList.remove('open'); }
-function navigate(view) { if (document.body.classList.contains('user-mode') && !['builder', 'profile', 'leads', 'connections'].includes(view)) return; $$('.page-view').forEach((section) => section.classList.remove('active-view')); $(`#${view}View`).classList.add('active-view'); $$('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.view === view)); $('#breadcrumbCurrent').textContent = view.charAt(0).toUpperCase() + view.slice(1); $('#sidebar').classList.remove('open'); if (view === 'connections') { activeWorkspaceDatabase = null; $('#databaseListPanel').hidden = false; $('#databaseWorkspace').hidden = true; loadWorkspaceDatabases(); } }
+function navigate(view) { if (document.body.classList.contains('user-mode') && !['builder', 'profile', 'leads', 'connections'].includes(view)) return; $$('.page-view').forEach((section) => section.classList.remove('active-view')); $(`#${view}View`).classList.add('active-view'); $$('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.view === view)); $('#breadcrumbCurrent').textContent = view.charAt(0).toUpperCase() + view.slice(1); $('#sidebar').classList.remove('open'); if (view === 'connections') { activeWorkspaceDatabase = null; $('#databaseListPanel').hidden = false; $('#databaseWorkspace').hidden = true; $('#customDatabaseManager').hidden = true; loadWorkspaceDatabases(); } }
 $$('.nav-item, [data-view="projects"]').forEach((button) => button.addEventListener('click', () => navigate(button.dataset.view || 'projects')));
 $('#menuToggle').addEventListener('click', () => $('#sidebar').classList.toggle('open'));
 $('#connectionsBack').addEventListener('click', () => navigate('builder'));
-$('#databaseBack').addEventListener('click', () => { activeWorkspaceDatabase = null; $('#databaseWorkspace').hidden = true; $('#databaseListPanel').hidden = false; });
+$('#databaseBack').addEventListener('click', () => { activeWorkspaceDatabase = null; activeCustomSiteId = null; $('#databaseWorkspace').hidden = true; $('#customDatabaseManager').hidden = true; $('#databaseListPanel').hidden = false; });
+$('#newUserTableButton').addEventListener('click', () => {
+  $('#userTableForm').reset();
+  clearFormError($('#userTableForm'));
+  openModal('#userTableModal');
+});
+$$('[data-user-tab]').forEach((button) => button.addEventListener('click', () => {
+  activeCustomTab = button.dataset.userTab;
+  $$('[data-user-tab]').forEach((tab) => tab.classList.toggle('active', tab === button));
+  $('#customDatabaseBrowse').hidden = activeCustomTab !== 'browse';
+  $('#customDatabaseStructure').hidden = activeCustomTab !== 'structure';
+}));
 $('#newDataTableButton').addEventListener('click', () => { if (!activeWorkspaceDatabase) return; $('#dataTableForm').reset(); clearFormError($('#dataTableForm')); openModal('#dataTableModal'); });
 function updateDatabaseSourceFields() {
   const external = $('#databaseSource').value === 'external';
@@ -543,6 +688,62 @@ $('#connectionForm').addEventListener('submit', async (event) => {
     showFormError(event.target, error.message);
   }
 });
+$('#userTableForm').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  clearFormError(event.target);
+  if (!activeCustomSiteId) return;
+  const form = Object.fromEntries(new FormData(event.target));
+  let columns = [];
+  try {
+    if (String(form.columns || '').trim()) columns = JSON.parse(form.columns);
+  } catch {
+    showFormError(event.target, 'Initial columns must be valid JSON.');
+    return;
+  }
+  try {
+    await apiRequest(`/api/sites/${activeCustomSiteId}/tables`, {
+      method: 'POST',
+      body: JSON.stringify({ table_name: form.table_name, columns }),
+    });
+    closeModal('#userTableModal');
+    await loadCustomDatabaseTables();
+    showToast('Table created.');
+  } catch (error) { showFormError(event.target, error.message); }
+});
+
+$('#customDatabaseRowForm').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (!activeCustomTable) return;
+  const values = Object.fromEntries([...new FormData(event.target)].map(([name, value]) => [name, value === '' ? null : value]));
+  try {
+    const rowUrl = `/api/sites/${activeCustomSiteId}/tables/${activeCustomTable.id}/rows${editingCustomRowId ? `/${editingCustomRowId}` : ''}`;
+    await apiRequest(rowUrl, { method: editingCustomRowId ? 'PUT' : 'POST', body: JSON.stringify({ row_data: values }) });
+    editingCustomRowId = null;
+    await loadCustomDatabaseRows();
+    showToast('Row saved.');
+  } catch (error) { showFormError(event.target, error.message); }
+});
+
+$('#customDatabaseColumnForm').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  clearFormError(event.target);
+  if (!activeCustomTable) return;
+  const form = Object.fromEntries(new FormData(event.target));
+  try {
+    await apiRequest(`/api/sites/${activeCustomSiteId}/tables/${activeCustomTable.id}/columns`, {
+      method: 'POST',
+      body: JSON.stringify({
+        column_name: form.column_name,
+        data_type: form.data_type,
+        is_required: form.is_required === 'on',
+      }),
+    });
+    event.target.reset();
+    await loadCustomDatabaseTables();
+    showToast('Column added.');
+  } catch (error) { showFormError(event.target, error.message); }
+});
+
 $('#dataTableForm').addEventListener('submit', async (event) => {
   event.preventDefault();
   clearFormError(event.target);
@@ -607,6 +808,34 @@ const themeProfiles = {
   fitness: { title: 'Form House', description: 'Strength, mobility, and steady progress in a studio built around you.', accent: '#ed9a67', hero: 'Feel stronger in your own body.', heroDescription: 'Small-group training and expert coaching for sustainable energy every day.' },
   events: { title: 'Signal / 26', description: 'Ideas, people, and the conversations shaping the next chapter.', accent: '#91a5ed', hero: 'The future is a conversation.', heroDescription: 'One focused day of talks, workshops, and useful collisions of perspective.' }
 };
+const themeVisuals = {
+  studio: { text: '#25231f', surface: '#f4f1e9', accent: '#c7d66a', button: '#25231f', font: 'Georgia', align: 'left', motion: 'rise' },
+  commerce: { text: '#34241c', surface: '#fff2df', accent: '#f08c62', button: '#34241c', font: 'Manrope', align: 'center', motion: 'pop' },
+  saas: { text: '#17233d', surface: '#eaf0ff', accent: '#809ff1', button: '#28457f', font: 'Manrope', align: 'left', motion: 'slide' },
+  community: { text: '#462c2b', surface: '#fff0e9', accent: '#ec9c84', button: '#75443d', font: 'Georgia', align: 'center', motion: 'float' },
+  restaurant: { text: '#2d2118', surface: '#f4e8d8', accent: '#bd7539', button: '#56351f', font: 'Georgia', align: 'left', motion: 'reveal' },
+  creator: { text: '#17233b', surface: '#eaf1ff', accent: '#658bd4', button: '#263e68', font: 'Verdana', align: 'left', motion: 'tilt' },
+  course: { text: '#302545', surface: '#f0eaff', accent: '#a58bd5', button: '#493b67', font: 'Manrope', align: 'center', motion: 'rise' },
+  'real-estate': { text: '#203b32', surface: '#e8f1eb', accent: '#6f9d83', button: '#294c3d', font: 'Georgia', align: 'left', motion: 'slide' },
+  fitness: { text: '#27211d', surface: '#fff0e3', accent: '#e88951', button: '#27211d', font: 'Verdana', align: 'left', motion: 'pop' },
+  events: { text: '#f7f8ff', surface: '#18213e', accent: '#8fa5ff', button: '#485bb2', font: 'DM Mono', align: 'center', motion: 'glow' }
+};
+const animationOptions = [
+  ['auto', 'Use template animation'],
+  ['rise', 'Fade up'],
+  ['pop', 'Zoom in'],
+  ['slide', 'Slide from left'],
+  ['slide-right', 'Slide from right'],
+  ['float', 'Float in'],
+  ['reveal', 'Reveal wipe'],
+  ['tilt', 'Tilt in'],
+  ['glow', 'Glow in'],
+  ['bounce', 'Bounce in'],
+  ['flip', 'Flip in'],
+  ['blur', 'Blur in'],
+  ['rotate', 'Rotate in'],
+  ['fade', 'Fade in']
+];
 const completePageSets = {
   studio: [['Home', ['nav', 'hero', 'feature', 'footer']], ['Work', ['nav', 'gallery', 'image', 'footer']], ['Services', ['nav', 'feature', 'pricing', 'footer']], ['Journal', ['nav', 'text', 'testimonial', 'footer']], ['Contact', ['nav', 'form', 'faq', 'footer']]],
   commerce: [['Home', ['nav', 'hero', 'feature', 'footer']], ['Shop', ['nav', 'product', 'footer']], ['Collections', ['nav', 'image', 'feature', 'footer']], ['About', ['nav', 'text', 'testimonial', 'footer']], ['Contact', ['nav', 'form', 'faq', 'footer']]],
@@ -639,8 +868,16 @@ function openBuilder(projectId) {
   $('#builderTypeLabel').textContent = activeProject.type;
   function addSiteSettings() {
     if ($('#siteSettings')) return;
-    $('.builder-heading').insertAdjacentHTML('afterend', '<form id="siteSettings" class="site-settings"><strong>Site settings</strong><label>Site title<input id="siteTitle" maxlength="60" /></label><label>Site description<input id="siteDescription" maxlength="140" /></label><label>Brand color<input id="siteAccent" type="color" value="#d8f36b" /></label><button class="outline-button" type="submit">Save site settings</button></form>');
+    const animationSelect = animationOptions.map(([value, label]) => `<option value="${value}">${label}</option>`).join('');
+    $('.builder-heading').insertAdjacentHTML('afterend', `<form id="siteSettings" class="site-settings"><strong>Site settings</strong><label>Site title<input id="siteTitle" maxlength="60" /></label><label>Site description<input id="siteDescription" maxlength="140" /></label><label>Brand color<input id="siteAccent" type="color" value="#d8f36b" /></label><label>Section animation<select id="siteAnimation">${animationSelect}</select></label><button class="outline-button" type="submit">Save site settings</button></form>`);
     $('#siteSettings').addEventListener('submit', (event) => { event.preventDefault(); activeProject.siteSettings = { title: $('#siteTitle').value.trim() || activeProject.name, description: $('#siteDescription').value.trim(), accent: $('#siteAccent').value }; save(); renderHostedPage(activePageIndex); showToast('Site settings saved.'); });
+    $('#siteAnimation').addEventListener('change', () => {
+      activeProject.builderAnimation = $('#siteAnimation').value;
+      save();
+      renderCanvas();
+      if ($('#hostedModal').classList.contains('open')) renderHostedPage(activePageIndex);
+      showToast('Animation updated.');
+    });
   }
   function renderSiteSettings() {
     const settings = activeProject?.siteSettings || {};
@@ -648,6 +885,7 @@ function openBuilder(projectId) {
     $('#siteTitle').value = settings.title || activeProject.name;
     $('#siteDescription').value = settings.description || activeProject.brief || '';
     $('#siteAccent').value = settings.accent || '#d8f36b';
+    $('#siteAnimation').value = activeProject.builderAnimation || 'auto';
   }
   $('#canvasSlug').textContent = activeProject.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || 'your-site';
   if (!$('#toggleLibrary')) { $('.builder-actions').insertAdjacentHTML('afterbegin', '<button class="outline-button" id="toggleLibrary">☷ Sections</button>'); $('#toggleLibrary').addEventListener('click', () => { $('.builder-layout').classList.toggle('library-collapsed'); $('#toggleLibrary').textContent = $('.builder-layout').classList.contains('library-collapsed') ? '☷ Show sections' : '☷ Sections'; }); }
@@ -671,7 +909,7 @@ function renderBuilderBlocks() {
   if ($('#themeLibrary')) { $('#themeLibrary').style.display = 'none'; $('#themeLibrary').previousElementSibling.style.display = 'none'; }
   $('#addApiTemplate').onclick = addTemplateFromApi;
   const query = ($('#templateSearch').value || '').toLowerCase();
-  $('#templateGallery').innerHTML = themeDefinitions.filter((theme) => `${theme.name} ${theme.note}`.toLowerCase().includes(query)).map((theme) => `<button class="theme-card ${activeProject.builderTheme === theme.id ? 'selected' : ''}" data-theme-id="${theme.id}"><span class="template-preview" style="--template-color:${theme.swatch}"><i></i><i></i><i></i><strong>${(themeProfiles[theme.id]?.title || theme.name).split(' ')[0]}</strong></span><span><strong>${theme.name}</strong><small>${themeProfiles[theme.id]?.description || theme.note}</small></span><b>Use</b></button>`).join('') || '<p class="template-empty">No templates found.</p>';
+  $('#templateGallery').innerHTML = themeDefinitions.filter((theme) => `${theme.name} ${theme.note}`.toLowerCase().includes(query)).map((theme) => `<button class="theme-card ${activeProject.builderTheme === theme.id ? 'selected' : ''}" data-theme-id="${escapeHtml(theme.id)}"><span class="template-preview themed-page" data-theme="${escapeHtml(theme.id)}" style="--template-color:${safeColor(theme.swatch, '#dfeaff')}"><i></i><i></i><i></i><strong>${escapeHtml((themeProfiles[theme.id]?.title || theme.name).split(' ')[0])}</strong></span><span><strong>${escapeHtml(theme.name)}</strong><small>${escapeHtml(themeProfiles[theme.id]?.description || theme.note)}</small></span><b>Use</b></button>`).join('') || '<p class="template-empty">No templates found.</p>';
   $$('#templateGallery .theme-card').forEach((card) => card.addEventListener('click', () => { applyTheme(card.dataset.themeId); $('#templateModal').classList.remove('open'); }));
   $('#blockLibrary').innerHTML = blockDefinitions.map((block) => `<div class="library-block" draggable="true" data-block-type="${block.type}"><span class="block-icon">${block.icon}</span>${block.label}<span class="drag-grip">⠿</span></div>`).join('');
   $$('.library-block').forEach((block) => {
@@ -693,10 +931,34 @@ function applyTheme(themeId) {
   const theme = themeDefinitions.find((item) => item.id === themeId);
   if (!theme || !activeProject) return;
   const profile = themeProfiles[themeId] || { title: theme.name, description: theme.note, accent: theme.swatch, hero: 'Make something people remember.', heroDescription: 'A flexible starting point for your next website.' };
+  const visual = themeVisuals[themeId] || { text: '#172320', surface: '#f4f7f1', accent: profile.accent, button: '#172320', font: 'Manrope', align: 'left' };
   const byType = (type) => blockDefinitions.find((block) => block.type === type);
   activeProject.builderTheme = themeId;
+  activeProject.builderAnimation = 'auto';
+  if ($('#siteAnimation')) $('#siteAnimation').value = 'auto';
   activeProject.siteSettings = { title: profile.title, description: profile.description, accent: profile.accent };
-  activeProject.builderPages = theme.pages.map(([name, types]) => ({ name, sections: types.map((type) => { const definition = byType(type); const isHero = type === 'hero'; return { type, order: definition.order, content: { heading: isHero ? profile.hero : definition.heading, description: isHero ? profile.heroDescription : definition.description, button: definition.button, navLinks: type === 'nav' ? ['Home', 'Products', 'Services', 'About', 'Contact'] : undefined, background: isHero ? `${profile.accent}33` : '#ffffff', textColor: '#172320', buttonColor: '#172320' } }; }) }));
+  activeProject.builderPages = theme.pages.map(([name, types]) => ({ name, sections: types.map((type, index) => {
+    const definition = byType(type);
+    const isHero = type === 'hero';
+    const isFooter = type === 'footer';
+    const isNav = type === 'nav';
+    const isEvents = themeId === 'events';
+    return {
+      type,
+      order: definition.order,
+      content: {
+        heading: isHero ? profile.hero : definition.heading,
+        description: isHero ? profile.heroDescription : definition.description,
+        button: definition.button,
+        navLinks: isNav ? ['Home', 'Products', 'Services', 'About', 'Contact'] : undefined,
+        background: isFooter ? visual.text : isEvents && index % 2 ? '#202b4d' : isHero ? visual.surface : index % 2 ? '#ffffff' : visual.surface,
+        textColor: isFooter || isEvents ? '#ffffff' : visual.text,
+        buttonColor: visual.button,
+        fontFamily: visual.font,
+        textAlign: isHero ? visual.align : 'left',
+      }
+    };
+  }) }));
   activeProject.builderSections = activeProject.builderPages[0].sections; activePageIndex = 0; selectedSection = null; $('#inspectorForm').classList.remove('visible'); $('#inspectorEmpty').style.display = 'block'; renderPageTabs(); renderCanvas(); showToast(`${theme.name} template applied with ${theme.pages.length} pages.`);
 }
 function ensurePages() {
@@ -743,7 +1005,9 @@ function sectionMarkup(section, index) {
   const products = section.type === 'product' ? `<div class="product-grid">${productItems}</div>${document.body.classList.contains('user-mode') ? '<button class="add-product" type="button">＋ Add product</button>' : ''}` : '';
   const faq = section.type === 'faq' ? '<div class="faq-lines"><span>What does this include? <b>＋</b></span><span>Can I change my plan? <b>＋</b></span></div>' : '';
   const imageClass = ['image', 'gallery'].includes(section.type) && !content.image ? ' without-image' : '';
-  return `<article class="canvas-section section-${escapeHtml(section.type)}${imageClass} ${selectedSection === index ? 'selected' : ''}" draggable="true" style="${style}" data-section-index="${index}"><div class="section-controls"><button class="move-section" type="button" data-move="top" title="Move to top">⇈</button><button class="move-section" type="button" data-move="up" title="Move up">↑</button><button class="move-section" type="button" data-move="down" title="Move down">↓</button><button class="move-section" type="button" data-move="bottom" title="Move to bottom">⇊</button><button class="remove-section" type="button" title="Remove section" aria-label="Remove ${escapeHtml(definition.label)}">×</button></div>${image}<h2>${escapeHtml(content.heading)}</h2><p>${escapeHtml(content.description)}</p>${navLinks}${features}${pricing}${products}${faq}${form}${!formTypes.includes(section.type) && !['feature', 'pricing', 'faq', 'image', 'gallery', 'nav', 'product'].includes(section.type) ? button : ''}</article>`;
+  const selectedMotion = activeProject?.builderAnimation || 'auto';
+  const motion = selectedMotion === 'auto' ? themeVisuals[activeProject?.builderTheme]?.motion || 'rise' : animationOptions.some(([value]) => value === selectedMotion) ? selectedMotion : 'rise';
+  return `<article class="canvas-section section-${escapeHtml(section.type)}${imageClass} ${selectedSection === index ? 'selected' : ''}" draggable="true" style="${style}" data-motion="${motion}" data-section-index="${index}"><div class="section-controls"><button class="move-section" type="button" data-move="top" title="Move to top">⇈</button><button class="move-section" type="button" data-move="up" title="Move up">↑</button><button class="move-section" type="button" data-move="down" title="Move down">↓</button><button class="move-section" type="button" data-move="bottom" title="Move to bottom">⇊</button><button class="remove-section" type="button" title="Remove section" aria-label="Remove ${escapeHtml(definition.label)}">×</button></div>${image}<h2>${escapeHtml(content.heading)}</h2><p>${escapeHtml(content.description)}</p>${navLinks}${features}${pricing}${products}${faq}${form}${!formTypes.includes(section.type) && !['feature', 'pricing', 'faq', 'image', 'gallery', 'nav', 'product'].includes(section.type) ? button : ''}</article>`;
 }
 function addInspectorStyleControls() {
   if ($('#sectionStyleControls')) return;
@@ -771,6 +1035,8 @@ function importProjectFile(event) {
 }
 function renderCanvas() {
   ensurePages();
+  $('#builderCanvas').classList.add('themed-page');
+  $('#builderCanvas').dataset.theme = activeProject.builderTheme || 'studio';
   const sections = activeProject.builderSections || [];
   activeProject.builderSections = sections;
   $('#canvasEmpty').style.display = sections.length ? 'none' : 'flex';
@@ -810,32 +1076,107 @@ $('#inspectorForm').addEventListener('submit', (event) => { event.preventDefault
 $('#closeInspector').addEventListener('click', () => { selectedSection = null; $('#inspectorForm').classList.remove('visible'); $('#inspectorEmpty').style.display = 'block'; $$('#builderCanvas .canvas-section').forEach((node) => node.classList.remove('selected')); });
 $('#backToProjects').addEventListener('click', () => navigate('projects'));
 $('#previewButton').addEventListener('click', () => { $('#builderView').classList.toggle('preview-mode'); showToast($('#builderView').classList.contains('preview-mode') ? 'Preview mode enabled.' : 'Back to editing.'); });
-function renderHostedPage(pageIndex) { ensurePages(); const page = activeProject.builderPages[pageIndex]; const settings = activeProject.siteSettings || {}; const pageNav = activeProject.builderPages.map((item, index) => `<button class="hosted-page-tab ${index === pageIndex ? 'active' : ''}" data-hosted-page="${index}">${item.name}</button>`).join(''); const sections = page.sections.map((section, index) => sectionMarkup(section, index)).join(''); $('#hostedSite').innerHTML = `<nav class="hosted-page-nav">${pageNav}</nav><header class="hosted-site-intro"><h1>${settings.title || activeProject.name}</h1>${settings.description ? `<p>${settings.description}</p>` : ''}</header><div class="hosted-page-content">${sections}</div>`; $('#hostedSite').style.setProperty('--site-accent', settings.accent || '#d8f36b'); $('#hostedSite').querySelectorAll('.section-controls').forEach((control) => control.remove()); $('#hostedSite').querySelectorAll('.canvas-section').forEach((section) => { section.classList.remove('selected'); section.removeAttribute('draggable'); }); $('#hostedSite').querySelectorAll('.hosted-page-tab').forEach((tab) => tab.addEventListener('click', () => renderHostedPage(Number(tab.dataset.hostedPage)))); bindHostedInteractions(); }
-function bindHostedInteractions() { $('#hostedSite').querySelectorAll('.ready-form').forEach((form) => { form.noValidate = true; form.addEventListener('submit', async (event) => { event.preventDefault(); clearFormError(form); const data = Object.fromEntries(new FormData(form)); const message = data.message || 'Account form submission'; const slug = activeProject?.slug || activeProject?.publishedUrl?.match(/\/site\/([^/?]+)/)?.[1]; try { if (backendEnabled && slug) { await apiRequest(`/api/public/${encodeURIComponent(slug)}/submissions`, { method: 'POST', body: JSON.stringify({ name: data.name || 'Website visitor', email: data.email, message, formType: form.dataset.formType }) }); } form.reset(); showToast('Thanks. Your submission was received.'); } catch (error) { showFormError(form, error.message); } }); }); $('#hostedSite').querySelectorAll('.faq-lines span').forEach((item) => item.addEventListener('click', () => { item.classList.toggle('expanded'); item.querySelector('b').textContent = item.classList.contains('expanded') ? '−' : '＋'; })); $('#hostedSite').querySelectorAll('.canvas-button[href="#"]').forEach((button) => button.addEventListener('click', (event) => { event.preventDefault(); showToast('Add a destination link in the section settings.'); })); }
+function navigateHostedPage(pageIndex) {
+  if (!activeProject || !Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= activeProject.builderPages.length) return;
+  if (document.body.classList.contains('public-mode')) {
+    const url = new URL(location.href);
+    url.searchParams.set('page', String(pageIndex));
+    window.history.pushState({ hostedPage: pageIndex }, '', url);
+  }
+  renderHostedPage(pageIndex);
+}
+function hostedNavigationSlug(value) {
+  return String(value || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
+}
+function renderHostedPage(pageIndex) {
+  ensurePages();
+  if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= activeProject.builderPages.length) pageIndex = 0;
+  activePageIndex = pageIndex;
+  const page = activeProject.builderPages[pageIndex];
+  activeProject.builderSections = page.sections;
+  const settings = activeProject.siteSettings || {};
+  const pageNav = activeProject.builderPages.map((item, index) => `<button class="hosted-page-tab ${index === pageIndex ? 'active' : ''}" data-hosted-page="${index}" aria-current="${index === pageIndex ? 'page' : 'false'}">${escapeHtml(item.name)}</button>`).join('');
+  const sections = page.sections.map((section, index) => sectionMarkup(section, index)).join('');
+  $('#hostedSite').innerHTML = `<nav class="hosted-page-nav" aria-label="Website pages">${pageNav}</nav><header class="hosted-site-intro"><h1>${escapeHtml(settings.title || activeProject.name)}</h1>${settings.description ? `<p>${escapeHtml(settings.description)}</p>` : ''}</header><div class="hosted-page-content">${sections}</div>`;
+  $('#hostedSite').classList.add('themed-page');
+  $('#hostedSite').dataset.theme = activeProject.builderTheme || 'studio';
+  $('#hostedSite').style.setProperty('--site-accent', settings.accent || '#d8f36b');
+  $('#hostedSite').querySelectorAll('.section-controls').forEach((control) => control.remove());
+  $('#hostedSite').querySelectorAll('.canvas-section').forEach((section) => { section.classList.remove('selected'); section.removeAttribute('draggable'); });
+  $('#hostedSite').querySelectorAll('.hosted-page-tab').forEach((tab) => tab.addEventListener('click', () => navigateHostedPage(Number(tab.dataset.hostedPage))));
+  bindHostedInteractions();
+}
+window.addEventListener('popstate', () => {
+  if (!document.body.classList.contains('public-mode') || !activeProject) return;
+  const requestedPage = Number(new URLSearchParams(location.search).get('page') || 0);
+  renderHostedPage(Number.isInteger(requestedPage) ? requestedPage : 0);
+});
+function bindHostedInteractions() {
+  $('#hostedSite').querySelectorAll('.ready-form').forEach((form) => {
+    form.noValidate = true;
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      clearFormError(form);
+      const data = Object.fromEntries(new FormData(form));
+      const message = data.message || 'Account form submission';
+      const slug = activeProject?.slug || activeProject?.publishedUrl?.match(/\/site\/([^/?]+)/)?.[1];
+      try {
+        if (backendEnabled && slug) await apiRequest(`/api/public/${encodeURIComponent(slug)}/submissions`, { method: 'POST', body: JSON.stringify({ name: data.name || 'Website visitor', email: data.email, message, formType: form.dataset.formType }) });
+        form.reset();
+        showToast('Thanks. Your submission was received.');
+      } catch (error) { showFormError(form, error.message); }
+    });
+  });
+  $('#hostedSite').querySelectorAll('.faq-lines span').forEach((item) => item.addEventListener('click', () => {
+    item.classList.toggle('expanded');
+    item.querySelector('b').textContent = item.classList.contains('expanded') ? '−' : '＋';
+  }));
+  $('#hostedSite').querySelectorAll('[data-nav-link]').forEach((link) => link.addEventListener('click', (event) => {
+    const target = hostedNavigationSlug(link.textContent);
+    const pages = activeProject.builderPages || [];
+    const pageIndex = pages.findIndex((page) => hostedNavigationSlug(page.name) === target);
+    if (pageIndex >= 0) {
+      event.preventDefault();
+      navigateHostedPage(pageIndex);
+      return;
+    }
+    const sectionAliases = { products: 'product', services: 'feature', about: 'text', contact: 'form' };
+    const matchingSection = [...$('#hostedSite').querySelectorAll('.canvas-section')].find((section) => {
+      const heading = hostedNavigationSlug(section.querySelector('h2')?.textContent);
+      const type = section.classList.contains(`section-${sectionAliases[target] || target}`);
+      return heading === target || type;
+    });
+    if (matchingSection) {
+      event.preventDefault();
+      matchingSection.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' });
+    }
+  }));
+  $('#hostedSite').querySelectorAll('.canvas-button[href="#"]').forEach((button) => button.addEventListener('click', (event) => {
+    event.preventDefault();
+    showToast('Add a destination link in the section settings.');
+  }));
+}
 function showHostedSite() { ensurePages(); renderHostedPage(activePageIndex); $('#hostedUrl').textContent = activeProject.publishedUrl; $('#hostedUrl').href = activeProject.publishedUrl; $('#hostedModal').classList.add('open'); }
 function publishedUrlFor(project) { return project.publishedUrl || `${location.origin}${location.pathname}?site=${project.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '')}`; }
 async function publishCurrentSite() {
   if (!activeProject) { showToast('Open a project before publishing.'); return; }
+  if (!backendEnabled) {
+    showToast('Deploy needs a connected server so your website and URL work in other browsers.');
+    return;
+  }
   ensurePages();
   const project = projectSaveSnapshot(activeProject);
   try {
     setSaveState('Saving...');
-    if (backendEnabled) {
-      const timer = saveTimers.get(project.id);
-      if (timer) clearTimeout(timer);
-      saveTimers.delete(project.id);
-      const saved = await saveBackendProject(project);
-      if (!saved) { setSaveState('Save protected'); return; }
-      const result = await apiRequest(`/api/projects/${project.id}/publish`, { method: 'POST', body: JSON.stringify({}) });
-      const updated = backendProject(result.project);
-      Object.assign(activeProject, updated);
-      activeProject.publishedUrl = `${location.origin}${result.publicUrl}`;
-    } else {
-      activeProject.status = 'Live';
-      activeProject.publishedUrl = publishedUrlFor(activeProject);
-      activeProject.publishedAt = new Date().toISOString();
-      save();
-    }
+    const timer = saveTimers.get(project.id);
+    if (timer) clearTimeout(timer);
+    saveTimers.delete(project.id);
+    const saved = await saveBackendProject(project);
+    if (!saved) { setSaveState('Save protected'); return; }
+    const result = await apiRequest(`/api/projects/${project.id}/publish`, { method: 'POST', body: JSON.stringify({}) });
+    const updated = backendProject(result.project);
+    Object.assign(activeProject, updated);
+    activeProject.publishedUrl = `${location.origin}${result.publicUrl}`;
     setSaveState('Saved');
     $('#publishedLinkBar').classList.add('visible');
     $('#editorPublishedUrl').textContent = activeProject.publishedUrl;
@@ -853,12 +1194,71 @@ $('#publishButton').addEventListener('click', publishCurrentSite);
 $('#importFile').addEventListener('change', importProjectFile);
 function addProfilePage() {
   if ($('#profileView')) return;
-  $('.main-content').insertAdjacentHTML('beforeend', '<section class="page-view profile-view" id="profileView"><div class="profile-hero"><div><p class="eyebrow">Your account</p><h1>Your profile</h1><p class="heading-copy">Manage your identity and keep your website workspace personal.</p></div><button class="outline-button" id="profileBack">← Back to builder</button></div><div class="profile-grid"><div class="profile-card profile-identity"><div class="profile-avatar" id="profileAvatar">U</div><div><h2 id="profileNameDisplay">Website owner</h2><p id="profileEmailDisplay">you@example.com</p><p id="profileBioDisplay">Creator workspace</p></div><span class="profile-status">● Active account</span></div><form class="profile-card profile-form" id="profileForm"><h2>Customize your profile</h2><label>Full name<input id="profileName" required maxlength="60" /></label><label>Email address<input id="profileEmail" type="email" required maxlength="100" /></label><label>Workspace name<input id="profileWorkspace" required maxlength="60" /></label><label>Short bio<textarea id="profileBio" maxlength="120" placeholder="Tell visitors what you create"></textarea></label><label>Avatar color<input id="profileColor" type="color" value="#d8f36b" /></label><button class="primary-button" type="submit">Save profile</button><button class="outline-button danger-button" id="deleteAccountButton" type="button">Delete account</button></form><div class="profile-card profile-stats"><h2>Workspace snapshot</h2><div><strong id="profileProjectCount">0</strong><span>Projects</span></div><div><strong id="profileLiveCount">0</strong><span>Published sites</span></div><div><strong id="profileSectionCount">0</strong><span>Built sections</span></div></div><div class="profile-card profile-activity"><h2>Recent activity</h2><div id="profileActivity"></div></div></div></section>');
+  $('.main-content').insertAdjacentHTML('beforeend', `
+    <section class="page-view profile-view" id="profileView">
+      <div class="profile-hero">
+        <div><p class="eyebrow">Your account</p><h1>Your profile</h1><p class="heading-copy">Manage your identity and keep your website workspace personal.</p></div>
+        <button class="outline-button" id="profileBack">← Back to builder</button>
+      </div>
+      <div class="profile-grid">
+        <div class="profile-card profile-identity"><div class="profile-avatar" id="profileAvatar">U</div><div><h2 id="profileNameDisplay">Website owner</h2><p id="profileEmailDisplay">you@example.com</p><p id="profileBioDisplay">Creator workspace</p></div><span class="profile-status">● Active account</span></div>
+        <form class="profile-card profile-form" id="profileForm">
+          <h2>Customize your profile</h2>
+          <label>Full name<input id="profileName" required maxlength="60" /></label>
+          <label>Email address<input id="profileEmail" type="email" required maxlength="100" /></label>
+          <label>Workspace name<input id="profileWorkspace" required maxlength="60" /></label>
+          <label>Short bio<textarea id="profileBio" maxlength="120" placeholder="Tell visitors what you create"></textarea></label>
+          <label>Avatar color<input id="profileColor" type="color" value="#d8f36b" /></label>
+          <button class="primary-button" type="submit">Save profile</button>
+          <button class="outline-button danger-button" id="deleteAccountButton" type="button">Delete account</button>
+        </form>
+        <section class="profile-card profile-security">
+          <h2>Change password</h2>
+          <p>Use your current password to set a new one.</p>
+          <form id="changePasswordForm" class="profile-security-form">
+            <label>Current password<input name="currentPassword" type="password" autocomplete="current-password" required /></label>
+            <label>New password<input name="newPassword" type="password" autocomplete="new-password" minlength="8" maxlength="128" required /></label>
+            <label>Confirm new password<input name="confirmPassword" type="password" autocomplete="new-password" minlength="8" maxlength="128" required /></label>
+            <button class="primary-button" type="submit">Update password</button>
+          </form>
+        </section>
+        <div class="profile-card profile-stats"><h2>Workspace snapshot</h2><div><strong id="profileProjectCount">0</strong><span>Projects</span></div><div><strong id="profileLiveCount">0</strong><span>Published sites</span></div><div><strong id="profileSectionCount">0</strong><span>Built sections</span></div></div>
+        <div class="profile-card profile-activity"><h2>Recent activity</h2><div id="profileActivity"></div></div>
+      </div>
+    </section>
+  `);
   const profileVisual = $('.auth-art').cloneNode(true); profileVisual.className = 'profile-visual'; $('.profile-grid').append(profileVisual);
   $('#profileColor').closest('label').style.display = 'none';
   $('#profileBack').addEventListener('click', () => navigate('builder'));
   $('#deleteAccountButton').addEventListener('click', deleteCurrentAccount);
   $('#profileForm').addEventListener('submit', (event) => { event.preventDefault(); const user = JSON.parse(localStorage.getItem('cortexweb_user') || '{}'); user.name = $('#profileName').value.trim(); user.email = $('#profileEmail').value.trim(); user.bio = $('#profileBio').value.trim(); user.avatarColor = $('#profileColor').value; user.role = 'user'; localStorage.setItem('cortexweb_user', JSON.stringify(user)); $('.user-profile strong').textContent = user.name; renderProfile(); showToast('Profile updated successfully.'); });
+  $('#changePasswordForm').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    clearFormError(form);
+    const data = Object.fromEntries(new FormData(form));
+    if (data.newPassword !== data.confirmPassword) {
+      showFieldError(form.elements.confirmPassword, 'Passwords do not match.');
+      return;
+    }
+    try {
+      if (backendEnabled) {
+        await apiRequest('/api/auth/password', { method: 'POST', body: JSON.stringify(data) });
+      } else {
+        const user = JSON.parse(localStorage.getItem('cortexweb_user') || 'null');
+        if (!user?.passwordHash) throw new Error('Password changes for this account require a connected server.');
+        const [currentHash, nextHash] = await Promise.all([hashPassword(data.currentPassword), hashPassword(data.newPassword)]);
+        if (!currentHash || !nextHash) throw new Error('Secure password changes require a secure browser context.');
+        if (currentHash !== user.passwordHash) throw new Error('Your current password is incorrect.');
+        user.passwordHash = nextHash;
+        localStorage.setItem('cortexweb_user', JSON.stringify(user));
+      }
+      form.reset();
+      showToast('Password changed successfully.');
+    } catch (error) {
+      showFormError(form, error.message || 'Could not change your password.');
+    }
+  });
 }
 function renderProfile() {
   const user = JSON.parse(localStorage.getItem('cortexweb_user') || '{}');
@@ -921,10 +1321,15 @@ function switchAuthView(view) {
   const tabs = $$('.auth-tab');
   const login = $('#loginForm');
   const register = $('#registerForm');
+  const reset = $('#passwordResetForm');
   const isLogin = view === 'login';
+  const isRegister = view === 'register';
+  const isReset = view === 'forgot';
   tabs.forEach((tab) => tab.classList.toggle('active', tab.dataset.authView === view));
+  $('.auth-tabs').style.display = isReset ? 'none' : 'flex';
   login.classList.toggle('visible', isLogin);
-  register.classList.toggle('visible', !isLogin);
+  register.classList.toggle('visible', isRegister);
+  reset.classList.toggle('visible', isReset);
 }
 
 let registrationAwaitingOtp = false;
@@ -991,6 +1396,8 @@ function setupAuth() {
     route = '/register';
   } else if (requestedView === 'register') {
     route = '/register';
+  } else if (requestedView === 'login') {
+    route = '/login';
   }
   if (route === '/') {
     $('#authGate').classList.add('landing-mode');
@@ -1002,8 +1409,90 @@ function setupAuth() {
   }
   panel.querySelector('.auth-copy > p:last-child').textContent = 'Start with a blank page or choose a multi-page template. Edit each section and publish when your site is ready.';
   $('#connectionModalCopy').textContent = 'CortexWeb can host a dedicated database or connect to a MySQL server you provide.';
-  panel.querySelector('.auth-copy').insertAdjacentHTML('afterend', '<div class="auth-tabs"><button type="button" class="auth-tab active" data-auth-view="login">Log in</button><button type="button" class="auth-tab" data-auth-view="register">Create account</button></div><form id="loginForm" class="register-form auth-form"><label>Email address<input name="email" type="email" required placeholder="you@example.com" /></label><label>Password<input name="password" type="password" required placeholder="Enter your password" /></label><label class="remember-field"><input name="remember" type="checkbox" /> Remember me</label><button class="primary-button auth-submit" type="submit">Log in <span>→</span></button><p class="auth-note">CortexWeb demo authentication stores only a browser-local password hash.</p></form>');
+  panel.querySelector('.auth-copy').insertAdjacentHTML('afterend', `
+    <div class="auth-tabs"><button type="button" class="auth-tab active" data-auth-view="login">Log in</button><button type="button" class="auth-tab" data-auth-view="register">Create account</button></div>
+    <form id="loginForm" class="register-form auth-form">
+      <label>Email address<input name="email" type="email" autocomplete="username" required placeholder="you@example.com" /></label>
+      <label>Password<input name="password" type="password" autocomplete="current-password" required placeholder="Enter your password" /></label>
+      <label class="remember-field"><input name="remember" type="checkbox" /> Remember me</label>
+      <button type="button" class="auth-recovery-link" id="forgotPasswordButton">Forgot password?</button>
+      <button class="primary-button auth-submit" type="submit">Log in <span>→</span></button>
+      <p class="auth-note">Accounts use server-side password hashing when the Node server is available.</p>
+    </form>
+    <form id="passwordResetForm" class="register-form auth-form">
+      <label>Email address<input id="passwordResetEmail" name="email" type="email" autocomplete="email" required placeholder="you@example.com" /></label>
+      <div class="auth-reset-fields" id="passwordResetFields" hidden>
+        <label>Reset code<input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required disabled placeholder="6-digit code" /></label>
+        <label>New password<input name="newPassword" type="password" autocomplete="new-password" minlength="8" maxlength="128" required disabled placeholder="At least 8 characters" /></label>
+        <label>Confirm new password<input name="confirmPassword" type="password" autocomplete="new-password" minlength="8" maxlength="128" required disabled placeholder="Repeat your new password" /></label>
+      </div>
+      <button class="primary-button auth-submit" id="passwordResetSubmit" type="submit">Send reset code <span>→</span></button>
+      <p class="auth-note" id="passwordResetHint">We’ll email a one-time reset code if this address has an account.</p>
+      <button type="button" class="auth-back-link" id="passwordResetBack">← Back to log in</button>
+    </form>
+  `);
   $('#loginForm .auth-note').textContent = 'Accounts use server-side password hashing when the Node server is available.';
+  const resetForm = $('#passwordResetForm');
+  let passwordResetAwaitingCode = false;
+  const resetPasswordRecoveryForm = () => {
+    passwordResetAwaitingCode = false;
+    resetForm.reset();
+    clearFieldErrors(resetForm);
+    resetForm.querySelector('.auth-error')?.remove();
+    $('#passwordResetFields').hidden = true;
+    $('#passwordResetFields').querySelectorAll('input').forEach((field) => { field.disabled = true; });
+    $('#passwordResetEmail').readOnly = false;
+    $('#passwordResetSubmit').innerHTML = 'Send reset code <span>→</span>';
+    $('#passwordResetHint').textContent = 'We’ll email a one-time reset code if this address has an account.';
+  };
+  $('#forgotPasswordButton').addEventListener('click', () => {
+    const email = $('#loginForm').elements.email.value.trim();
+    resetPasswordRecoveryForm();
+    $('#passwordResetEmail').value = email;
+    switchAuthView('forgot');
+    $('#passwordResetEmail').focus();
+  });
+  $('#passwordResetBack').addEventListener('click', () => {
+    resetPasswordRecoveryForm();
+    switchAuthView('login');
+  });
+  resetForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const data = Object.fromEntries(new FormData(resetForm));
+    if (!backendEnabled) {
+      showAuthError('Password recovery needs a connected server with email verification configured.');
+      return;
+    }
+    if (!passwordResetAwaitingCode) {
+      try {
+        await apiRequest('/api/auth/password-reset/send', { method: 'POST', body: JSON.stringify({ email: data.email }) });
+        passwordResetAwaitingCode = true;
+        $('#passwordResetFields').hidden = false;
+        $('#passwordResetFields').querySelectorAll('input').forEach((field) => { field.disabled = false; });
+        $('#passwordResetEmail').readOnly = true;
+        $('#passwordResetSubmit').innerHTML = 'Reset password <span>→</span>';
+        $('#passwordResetHint').textContent = 'If an account exists for that address, a reset code has been sent. Codes expire in 10 minutes.';
+        $('#passwordResetFields input[name="code"]').focus();
+      } catch (error) {
+        showAuthError(error.message);
+      }
+      return;
+    }
+    if (data.newPassword !== data.confirmPassword) {
+      showFieldError(resetForm.elements.confirmPassword, 'Passwords do not match.');
+      return;
+    }
+    try {
+      await apiRequest('/api/auth/password-reset/verify', { method: 'POST', body: JSON.stringify(data) });
+      resetPasswordRecoveryForm();
+      switchAuthView('login');
+      $('#loginForm').elements.email.value = data.email;
+      $('#loginForm').elements.password.value = '';
+      showToast('Password reset. Log in with your new password.');
+    } catch (error) {
+      showAuthError(error.message);
+    }
+  });
   const register = $('#registerForm');
   register.classList.add('auth-form');
   register.querySelector('.auth-submit').insertAdjacentHTML('beforebegin', '<label id="registerOtpField" hidden>Email verification code<input id="registerOtpCode" name="verificationCode" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" placeholder="6-digit code" /></label><button id="resendRegisterOtp" class="outline-button auth-otp-resend" type="button" hidden>Send a new code</button>');
@@ -1020,6 +1509,8 @@ function setupAuth() {
 }
 function showAuthError(message) { const form = $('.auth-form.visible') || $('#loginForm'); let note = form.querySelector('.auth-error'); if (!note) { note = document.createElement('p'); note.className = 'auth-error'; form.appendChild(note); } note.textContent = message; note.hidden = false; }
 setupAuth();
+const storedUser = JSON.parse(localStorage.getItem('cortexweb_user') || 'null');
+const publishedSlug = new URLSearchParams(location.search).get('site') || location.pathname.match(/^\/site\/([^/]+)$/)?.[1];
 async function initializeBackend() {
   try {
     const csrfResponse = await fetch('/api/csrf', { credentials: 'same-origin' });
@@ -1027,7 +1518,7 @@ async function initializeBackend() {
     csrfToken = (await csrfResponse.json()).csrfToken;
     const session = await apiRequest('/api/me');
     backendEnabled = true;
-    if (session.user) {
+    if (session.user && !publishedSlug) {
       backendUser = session.user;
       await hydrateBackend();
       hideAuthGate();
@@ -1043,8 +1534,6 @@ async function initializeBackend() {
   }
 }
 initializeBackend();
-const storedUser = JSON.parse(localStorage.getItem('cortexweb_user') || 'null');
-const publishedSlug = new URLSearchParams(location.search).get('site') || location.pathname.match(/^\/site\/([^/]+)$/)?.[1];
 async function initializePublicSite() {
   if (!publishedSlug) return;
   try {
@@ -1056,16 +1545,28 @@ async function initializePublicSite() {
     document.body.classList.add('public-mode');
     hideAuthGate();
     openBuilder(publishedProject.id);
+    const requestedPage = Number(new URLSearchParams(location.search).get('page') || 0);
+    activePageIndex = Number.isInteger(requestedPage) ? requestedPage : 0;
     showHostedSite();
   } catch (error) {
     console.error(`[CortexWeb] Failed to load published website "${publishedSlug}".`, error);
-    const publishedProject = projects.find((project) => project.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') === publishedSlug);
+    const publishedProject = !error.status && !backendEnabled
+      ? projects.find((project) => project.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') === publishedSlug)
+      : null;
     if (publishedProject) {
       document.body.classList.remove('user-mode');
       document.body.classList.add('public-mode');
       hideAuthGate();
       openBuilder(publishedProject.id);
       showHostedSite();
+    } else {
+      document.body.classList.add('public-mode');
+      hideAuthGate();
+      const message = error.status === 404
+        ? 'This website is unavailable or has been unpublished.'
+        : 'This website could not load. Check the server connection and try again.';
+      $('#hostedSite').innerHTML = `<main class="published-site-error"><h1>Website unavailable</h1><p>${escapeHtml(message)}</p></main>`;
+      $('#hostedModal').classList.add('open');
     }
   }
 }

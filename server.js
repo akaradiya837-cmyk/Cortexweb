@@ -28,6 +28,7 @@ let db;
 const port = Number(process.env.PORT || 3000);
 const sessions = new Map();
 const otpSentAtByEmail = new Map();
+const passwordResetSentAtByEmail = new Map();
 const otpLifetimeMs = 10 * 60 * 1000;
 const otpResendDelayMs = 60 * 1000;
 const mimeTypes = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.ico': 'image/x-icon' };
@@ -154,6 +155,63 @@ async function ownedWorkspaceTable(id, userId, executor) {
   return rows[0];
 }
 
+function validUserDatabaseName(value) {
+  return typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,99}$/.test(value);
+}
+
+const userColumnTypes = new Set(['TEXT', 'NUMBER', 'BOOLEAN', 'DATE', 'IMAGE_URL']);
+
+function parseUserRowData(value) {
+  if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+function validateUserRow(row, columns) {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return { error: 'Row data must be a JSON object.' };
+  const allowed = new Set(columns.map((column) => column.column_name));
+  if (Object.keys(row).some((key) => !allowed.has(key))) return { error: 'Row data contains an unknown column.' };
+  const values = {};
+  for (const column of columns) {
+    const raw = row[column.column_name];
+    if (raw === undefined || raw === null || raw === '') {
+      if (column.is_required) return { error: `${column.column_name} is required.` };
+      values[column.column_name] = null;
+      continue;
+    }
+    if (column.data_type === 'TEXT') {
+      values[column.column_name] = typeof raw === 'string' ? raw : String(raw);
+    } else if (column.data_type === 'NUMBER') {
+      if (!Number.isFinite(Number(raw))) return { error: `${column.column_name} must be a number.` };
+      values[column.column_name] = Number(raw);
+    } else if (column.data_type === 'BOOLEAN') {
+      if (![true, false, 1, 0, '1', '0', 'true', 'false'].includes(raw)) return { error: `${column.column_name} must be true or false.` };
+      values[column.column_name] = raw === true || raw === 1 || raw === '1' || raw === 'true';
+    } else if (column.data_type === 'DATE') {
+      if (typeof raw !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(raw) || Number.isNaN(Date.parse(`${raw}T00:00:00Z`))) {
+        return { error: `${column.column_name} must be a valid YYYY-MM-DD date.` };
+      }
+      values[column.column_name] = raw;
+    } else if (column.data_type === 'IMAGE_URL') {
+      try {
+        const url = new URL(String(raw));
+        if (!['http:', 'https:'].includes(url.protocol)) throw new Error();
+        values[column.column_name] = url.toString();
+      } catch {
+        return { error: `${column.column_name} must be a valid HTTP or HTTPS image URL.` };
+      }
+    }
+  }
+  return { values };
+}
+
 function validateImportedRows(rows, columns) {
   if (!Array.isArray(rows) || rows.length > 5000) return { error: 'Import must contain no more than 5,000 rows.' };
   const result = [];
@@ -172,6 +230,230 @@ async function api(req, res, session, pathname, database = db) {
   const db = database;
   if (pathname === '/api/csrf' && req.method === 'GET') return json(res, 200, { csrfToken: session.csrf });
   if (!requireCsrf(req, session, res)) return;
+
+  const siteTablesMatch = pathname.match(/^\/api\/sites\/(\d+)\/tables$/);
+  if (siteTablesMatch && ['GET', 'POST'].includes(req.method)) {
+    if (!requireUser(session, res)) return;
+    const site = await ownedProject(siteTablesMatch[1], session.userId, db);
+    if (!site) return json(res, 404, { error: 'Site not found.' });
+    if (req.method === 'GET') {
+      const [tables] = await db.execute(
+        'SELECT id, site_id, table_name, created_at FROM user_tables WHERE site_id = ? ORDER BY table_name',
+        [site.id]
+      );
+      const result = [];
+      for (const table of tables) {
+        const [columns] = await db.execute(
+          'SELECT id, table_id, column_name, data_type, is_required, sort_order FROM user_columns WHERE table_id = ? ORDER BY sort_order, id',
+          [table.id]
+        );
+        result.push({ ...table, columns });
+      }
+      return json(res, 200, { tables: result });
+    }
+
+    const body = await readBody(req);
+    const tableName = String(body.table_name || '').trim();
+    if (!validUserDatabaseName(tableName)) return json(res, 422, { error: 'Table name must start with a letter and contain only letters, numbers, and underscores.' });
+    const initialColumns = body.columns === undefined ? [] : body.columns;
+    if (!Array.isArray(initialColumns) || initialColumns.length > 50) return json(res, 422, { error: 'Columns must be an array with no more than 50 items.' });
+
+    const normalizedColumns = [];
+    const names = new Set();
+    for (let index = 0; index < initialColumns.length; index += 1) {
+      const column = initialColumns[index];
+      const columnName = String(column?.column_name || '').trim();
+      const dataType = String(column?.data_type || '').toUpperCase();
+      if (!validUserDatabaseName(columnName) || names.has(columnName.toLowerCase()) || !userColumnTypes.has(dataType)) {
+        return json(res, 422, { error: 'Each column needs a unique valid name and a supported data type.' });
+      }
+      names.add(columnName.toLowerCase());
+      normalizedColumns.push({
+        column_name: columnName,
+        data_type: dataType,
+        is_required: column?.is_required === true,
+        sort_order: Number.isInteger(column?.sort_order) ? column.sort_order : index,
+      });
+    }
+
+    const connection = await db.getConnection();
+    try {
+      await connection.beginTransaction();
+      const [tableResult] = await connection.execute(
+        'INSERT INTO user_tables (site_id, table_name) VALUES (?, ?)',
+        [site.id, tableName]
+      );
+      for (const column of normalizedColumns) {
+        await connection.execute(
+          'INSERT INTO user_columns (table_id, column_name, data_type, is_required, sort_order) VALUES (?, ?, ?, ?, ?)',
+          [tableResult.insertId, column.column_name, column.data_type, column.is_required, column.sort_order]
+        );
+      }
+      await connection.commit();
+      const [tableRows] = await db.execute('SELECT id, site_id, table_name, created_at FROM user_tables WHERE id = ?', [tableResult.insertId]);
+      const [columns] = await db.execute(
+        'SELECT id, table_id, column_name, data_type, is_required, sort_order FROM user_columns WHERE table_id = ? ORDER BY sort_order, id',
+        [tableResult.insertId]
+      );
+      return json(res, 201, { table: { ...tableRows[0], columns } });
+    } catch (error) {
+      await connection.rollback();
+      if (error?.code === 'ER_DUP_ENTRY') return json(res, 409, { error: 'A table with that name already exists for this site.' });
+      return json(res, 500, { error: 'Could not create the table.' });
+    } finally {
+      connection.release();
+    }
+  }
+
+  const siteTableDeleteMatch = pathname.match(/^\/api\/sites\/(\d+)\/tables\/(\d+)$/);
+  if (siteTableDeleteMatch && req.method === 'DELETE') {
+    if (!requireUser(session, res)) return;
+    const site = await ownedProject(siteTableDeleteMatch[1], session.userId, db);
+    if (!site) return json(res, 404, { error: 'Site not found.' });
+    const [tables] = await db.execute('SELECT id FROM user_tables WHERE id = ? AND site_id = ?', [Number(siteTableDeleteMatch[2]), site.id]);
+    if (!tables[0]) return json(res, 404, { error: 'Table not found.' });
+    await db.execute('DELETE FROM user_tables WHERE id = ? AND site_id = ?', [tables[0].id, site.id]);
+    return empty(res);
+  }
+
+  const siteColumnsMatch = pathname.match(/^\/api\/sites\/(\d+)\/tables\/(\d+)\/columns$/);
+  if (siteColumnsMatch && req.method === 'POST') {
+    if (!requireUser(session, res)) return;
+    const site = await ownedProject(siteColumnsMatch[1], session.userId, db);
+    if (!site) return json(res, 404, { error: 'Site not found.' });
+    const [tables] = await db.execute('SELECT id FROM user_tables WHERE id = ? AND site_id = ?', [Number(siteColumnsMatch[2]), site.id]);
+    if (!tables[0]) return json(res, 404, { error: 'Table not found.' });
+    const body = await readBody(req);
+    const columnName = String(body.column_name || '').trim();
+    const dataType = String(body.data_type || '').toUpperCase();
+    if (!validUserDatabaseName(columnName) || !userColumnTypes.has(dataType)) {
+      return json(res, 422, { error: 'Enter a valid column name and supported data type.' });
+    }
+    const [existing] = await db.execute(
+      'SELECT id FROM user_columns WHERE table_id = ? AND LOWER(column_name) = LOWER(?)',
+      [tables[0].id, columnName]
+    );
+    if (existing[0]) return json(res, 409, { error: 'A column with that name already exists.' });
+    const [sortRows] = await db.execute('SELECT COALESCE(MAX(sort_order), -1) + 1 AS sort_order FROM user_columns WHERE table_id = ?', [tables[0].id]);
+    const [result] = await db.execute(
+      'INSERT INTO user_columns (table_id, column_name, data_type, is_required, sort_order) VALUES (?, ?, ?, ?, ?)',
+      [tables[0].id, columnName, dataType, body.is_required === true, Number(sortRows[0]?.sort_order || 0)]
+    );
+    const [columns] = await db.execute(
+      'SELECT id, table_id, column_name, data_type, is_required, sort_order FROM user_columns WHERE id = ?',
+      [result.insertId]
+    );
+    return json(res, 201, { column: columns[0] });
+  }
+
+  const siteColumnDeleteMatch = pathname.match(/^\/api\/sites\/(\d+)\/tables\/(\d+)\/columns\/(\d+)$/);
+  if (siteColumnDeleteMatch && req.method === 'DELETE') {
+    if (!requireUser(session, res)) return;
+    const site = await ownedProject(siteColumnDeleteMatch[1], session.userId, db);
+    if (!site) return json(res, 404, { error: 'Site not found.' });
+    const [tables] = await db.execute('SELECT id FROM user_tables WHERE id = ? AND site_id = ?', [Number(siteColumnDeleteMatch[2]), site.id]);
+    if (!tables[0]) return json(res, 404, { error: 'Table not found.' });
+    const [columns] = await db.execute(
+      'SELECT id, column_name FROM user_columns WHERE id = ? AND table_id = ?',
+      [Number(siteColumnDeleteMatch[3]), tables[0].id]
+    );
+    if (!columns[0]) return json(res, 404, { error: 'Column not found.' });
+    const connection = await db.getConnection();
+    try {
+      await connection.beginTransaction();
+      await connection.execute(
+        'UPDATE user_rows SET row_data = JSON_REMOVE(row_data, ?) , updated_at = CURRENT_TIMESTAMP WHERE table_id = ?',
+        [`$.${columns[0].column_name}`, tables[0].id]
+      );
+      await connection.execute('DELETE FROM user_columns WHERE id = ? AND table_id = ?', [columns[0].id, tables[0].id]);
+      await connection.commit();
+      return empty(res);
+    } catch (error) {
+      await connection.rollback();
+      return json(res, 500, { error: 'Could not delete the column.' });
+    } finally {
+      connection.release();
+    }
+  }
+
+  const siteRowsMatch = pathname.match(/^\/api\/sites\/(\d+)\/tables\/(\d+)\/rows$/);
+  if (siteRowsMatch && ['GET', 'POST'].includes(req.method)) {
+    if (!requireUser(session, res)) return;
+    const site = await ownedProject(siteRowsMatch[1], session.userId, db);
+    if (!site) return json(res, 404, { error: 'Site not found.' });
+    const [tables] = await db.execute('SELECT id FROM user_tables WHERE id = ? AND site_id = ?', [Number(siteRowsMatch[2]), site.id]);
+    if (!tables[0]) return json(res, 404, { error: 'Table not found.' });
+    if (req.method === 'GET') {
+      const url = new URL(req.url, 'http://localhost');
+      const page = Math.max(1, Number(url.searchParams.get('page') || 1));
+      const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit') || 25)));
+      const offset = (page - 1) * limit;
+      const [[countRow]] = await db.execute('SELECT COUNT(*) AS total FROM user_rows WHERE table_id = ?', [tables[0].id]);
+      const [rows] = await db.execute(
+        'SELECT id, row_data, created_at, updated_at FROM user_rows WHERE table_id = ? ORDER BY id DESC LIMIT ? OFFSET ?',
+        [tables[0].id, limit, offset]
+      );
+      return json(res, 200, {
+        page,
+        limit,
+        total: Number(countRow.total),
+        rows: rows.map((row) => ({ ...row, row_data: parseUserRowData(row.row_data) })),
+      });
+    }
+    const [columns] = await db.execute(
+      'SELECT column_name, data_type, is_required, sort_order FROM user_columns WHERE table_id = ? ORDER BY sort_order, id',
+      [tables[0].id]
+    );
+    const body = await readBody(req);
+    const input = body.row_data && typeof body.row_data === 'object' ? body.row_data : body.values && typeof body.values === 'object' ? body.values : body;
+    const validated = validateUserRow(input, columns);
+    if (validated.error) return json(res, 422, { error: validated.error });
+    const [result] = await db.execute(
+      'INSERT INTO user_rows (table_id, row_data) VALUES (?, ?)',
+      [tables[0].id, JSON.stringify(validated.values)]
+    );
+    const [rows] = await db.execute(
+      'SELECT id, row_data, created_at, updated_at FROM user_rows WHERE id = ?',
+      [result.insertId]
+    );
+    return json(res, 201, { row: { ...rows[0], row_data: parseUserRowData(rows[0].row_data) } });
+  }
+
+  const siteRowMatch = pathname.match(/^\/api\/sites\/(\d+)\/tables\/(\d+)\/rows\/(\d+)$/);
+  if (siteRowMatch && ['PUT', 'DELETE'].includes(req.method)) {
+    if (!requireUser(session, res)) return;
+    const site = await ownedProject(siteRowMatch[1], session.userId, db);
+    if (!site) return json(res, 404, { error: 'Site not found.' });
+    const [tables] = await db.execute('SELECT id FROM user_tables WHERE id = ? AND site_id = ?', [Number(siteRowMatch[2]), site.id]);
+    if (!tables[0]) return json(res, 404, { error: 'Table not found.' });
+    const [rows] = await db.execute(
+      'SELECT id, row_data FROM user_rows WHERE id = ? AND table_id = ?',
+      [Number(siteRowMatch[3]), tables[0].id]
+    );
+    if (!rows[0]) return json(res, 404, { error: 'Row not found.' });
+    if (req.method === 'DELETE') {
+      await db.execute('DELETE FROM user_rows WHERE id = ? AND table_id = ?', [rows[0].id, tables[0].id]);
+      return empty(res);
+    }
+    const [columns] = await db.execute(
+      'SELECT column_name, data_type, is_required, sort_order FROM user_columns WHERE table_id = ? ORDER BY sort_order, id',
+      [tables[0].id]
+    );
+    const body = await readBody(req);
+    const input = body.row_data && typeof body.row_data === 'object' ? body.row_data : body.values && typeof body.values === 'object' ? body.values : body;
+    const merged = { ...parseUserRowData(rows[0].row_data), ...input };
+    const validated = validateUserRow(merged, columns);
+    if (validated.error) return json(res, 422, { error: validated.error });
+    await db.execute(
+      'UPDATE user_rows SET row_data = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND table_id = ?',
+      [JSON.stringify(validated.values), rows[0].id, tables[0].id]
+    );
+    const [updated] = await db.execute(
+      'SELECT id, row_data, created_at, updated_at FROM user_rows WHERE id = ?',
+      [rows[0].id]
+    );
+    return json(res, 200, { row: { ...updated[0], row_data: parseUserRowData(updated[0].row_data) } });
+  }
 
   if (pathname === '/api/me' && req.method === 'GET') {
     const [rows] = session.userId ? await db.execute('SELECT * FROM users WHERE id = ?', [session.userId]) : [[]];
@@ -285,6 +567,129 @@ return json(res, duplicate ? 409 : 500, { error: duplicate ? 'An account with th
     if (!user || !verifyPassword(body.password, user.password_hash)) return json(res, 401, { error: 'Email or password is incorrect.' });
     session.userId = Number(user.id);
     return json(res, 200, { user: publicUser(user) });
+  }
+
+  if (pathname === '/api/auth/password' && req.method === 'POST') {
+    if (!requireUser(session, res)) return;
+    const body = await readBody(req);
+    const currentPassword = String(body.currentPassword || '');
+    const newPassword = String(body.newPassword || '');
+    if (!currentPassword || newPassword.length < 8 || newPassword.length > 128 || newPassword !== String(body.confirmPassword || '')) {
+      return json(res, 422, { error: 'Enter your current password and matching new passwords (8–128 characters).' });
+    }
+
+    const [users] = await db.execute('SELECT id, password_hash FROM users WHERE id = ?', [session.userId]);
+    const user = users[0];
+    if (!user) {
+      session.userId = null;
+      return json(res, 401, { error: 'Your session has expired. Log in again.' });
+    }
+    if (!verifyPassword(currentPassword, user.password_hash)) return json(res, 401, { error: 'Your current password is incorrect.' });
+
+    await db.execute('UPDATE users SET password_hash = ? WHERE id = ?', [hashPassword(newPassword), user.id]);
+    for (const otherSession of sessions.values()) {
+      if (otherSession !== session && otherSession.userId === Number(user.id)) otherSession.userId = null;
+    }
+    return json(res, 200, { message: 'Password changed successfully.' });
+  }
+
+  if (pathname === '/api/auth/password-reset/send' && req.method === 'POST') {
+    const body = await readBody(req);
+    const email = textField(body.email, 254).toLowerCase();
+    if (!emailPattern.test(email)) return json(res, 422, { error: 'Enter a valid email address.' });
+
+    const smtpHost = process.env.SMTP_HOST;
+    const smtpUser = process.env.SMTP_USER;
+    const smtpPassword = process.env.SMTP_PASSWORD;
+    const smtpFrom = process.env.SMTP_FROM || smtpUser;
+    if (!smtpHost || !smtpFrom || (smtpUser && !smtpPassword)) {
+      return json(res, 503, { error: 'Password recovery is not configured. Set the SMTP settings on the server.' });
+    }
+
+    const now = Date.now();
+    for (const [sentEmail, sentAt] of passwordResetSentAtByEmail) {
+      if (now - sentAt >= otpResendDelayMs) passwordResetSentAtByEmail.delete(sentEmail);
+    }
+    if (now - (passwordResetSentAtByEmail.get(email) || 0) < otpResendDelayMs) {
+      return json(res, 429, { error: 'Wait a minute before requesting another password reset code.' });
+    }
+    passwordResetSentAtByEmail.set(email, now);
+    delete session.pendingPasswordReset;
+
+    const [users] = await db.execute('SELECT id FROM users WHERE email = ?', [email]);
+    const user = users[0];
+    if (!user) return json(res, 200, { message: 'If an account exists for that email, a reset code has been sent.' });
+
+    const code = String(crypto.randomInt(100000, 1000000));
+    const salt = crypto.randomBytes(16).toString('hex');
+    const transport = nodemailer.createTransport({
+      host: smtpHost,
+      port: Number(process.env.SMTP_PORT || 587),
+      secure: process.env.SMTP_SECURE === 'true',
+      ...(smtpUser ? { auth: { user: smtpUser, pass: smtpPassword } } : {}),
+    });
+    try {
+      await transport.sendMail({
+        from: smtpFrom,
+        to: email,
+        subject: 'Your CortexWeb password reset code',
+        text: `Your CortexWeb password reset code is ${code}. It expires in 10 minutes.`,
+        html: `<p>Your CortexWeb password reset code is <strong>${code}</strong>.</p><p>It expires in 10 minutes.</p>`,
+      });
+    } catch (error) {
+      passwordResetSentAtByEmail.delete(email);
+      console.error(`Could not send password reset email: ${error.message}`);
+      return json(res, 503, { error: 'Could not send a password reset email. Check the SMTP settings and try again.' });
+    }
+
+    session.pendingPasswordReset = {
+      userId: Number(user.id),
+      email,
+      codeHash: crypto.createHash('sha256').update(`${salt}:${code}`).digest('hex'),
+      salt,
+      expiresAt: Date.now() + otpLifetimeMs,
+      attempts: 0,
+    };
+    return json(res, 200, { message: 'If an account exists for that email, a reset code has been sent.' });
+  }
+
+  if (pathname === '/api/auth/password-reset/verify' && req.method === 'POST') {
+    const body = await readBody(req);
+    const pending = session.pendingPasswordReset;
+    const email = textField(body.email, 254).toLowerCase();
+    const code = String(body.code || '').trim();
+    const newPassword = String(body.newPassword || '');
+    if (!emailPattern.test(email) || newPassword.length < 8 || newPassword.length > 128 || newPassword !== String(body.confirmPassword || '')) {
+      return json(res, 422, { error: 'Enter the reset code and matching new passwords (8–128 characters).' });
+    }
+    if (!pending || pending.expiresAt <= Date.now()) {
+      delete session.pendingPasswordReset;
+      return json(res, 400, { error: 'Your reset code expired. Request a new one.' });
+    }
+    if (pending.attempts >= 5) {
+      delete session.pendingPasswordReset;
+      return json(res, 429, { error: 'Too many incorrect codes. Request a new password reset code.' });
+    }
+    if (pending.email !== email) return json(res, 400, { error: 'This reset code is not valid for that email address.' });
+
+    const submittedHash = crypto.createHash('sha256').update(`${pending.salt}:${code}`).digest();
+    const expectedHash = Buffer.from(pending.codeHash, 'hex');
+    if (!/^\d{6}$/.test(code) || !crypto.timingSafeEqual(submittedHash, expectedHash)) {
+      pending.attempts += 1;
+      return json(res, 422, { error: 'That password reset code is incorrect.' });
+    }
+
+    const [users] = await db.execute('SELECT id FROM users WHERE id = ? AND email = ?', [pending.userId, email]);
+    if (!users[0]) {
+      delete session.pendingPasswordReset;
+      return json(res, 400, { error: 'This password reset request is no longer valid.' });
+    }
+    await db.execute('UPDATE users SET password_hash = ? WHERE id = ?', [hashPassword(newPassword), pending.userId]);
+    for (const otherSession of sessions.values()) {
+      if (otherSession.userId === pending.userId) otherSession.userId = null;
+    }
+    delete session.pendingPasswordReset;
+    return json(res, 200, { message: 'Password reset successfully. Log in with your new password.' });
   }
 
   if (pathname === '/api/auth/account' && req.method === 'DELETE') {

@@ -1,0 +1,154 @@
+.auth-recovery-link,
+.auth-back-link {
+  width: max-content;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #647a36;
+  font: 700 10px Manrope, sans-serif;
+  cursor: pointer;
+}
+
+.auth-recovery-link {
+  justify-self: end;
+  margin-top: -3px;
+}
+
+.auth-back-link {
+  justify-self: start;
+  margin-top: 2px;
+}
+
+.auth-recovery-link:hover,
+.auth-back-link:hover {
+  color: #3e511d;
+  text-decoration: underline;
+}
+
+.auth-reset-fields {
+  display: grid;
+  gap: 15px;
+}
+
+.auth-reset-fields[hidden] {
+  display: none;
+}
+
+.auth-reset-fields input[name="code"] {
+  max-width: 180px;
+  letter-spacing: .24em;
+}
+
+.profile-security {
+  display: grid;
+  align-content: start;
+  gap: 10px;
+}
+
+.profile-security h2 {
+  margin-bottom: 0;
+}
+
+.profile-security > p {
+  margin: 0 0 6px;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.6;
+}
+
+.profile-security-form {
+  display: grid;
+  gap: 13px;
+}
+
+.profile-security-form label {
+  display: grid;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.profile-security-form input {
+  width: 100%;
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid #dce4dc;
+  border-radius: 4px;
+  color: var(--ink);
+  font: 11px Manrope, sans-serif;
+}
+
+.profile-security-form .primary-button {
+  margin-top: 3px;
+}
+
+.password-strength {
+  display: grid;
+  gap: 7px;
+  margin-top: 1px;
+}
+
+.password-strength-feedback {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 20px;
+}
+
+.password-strength-check {
+  display: grid;
+  width: 18px;
+  height: 18px;
+  flex: 0 0 18px;
+  place-items: center;
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: 800;
+  opacity: 0;
+  transform: scale(.65);
+  visibility: hidden;
+}
+
+.password-strength-label {
+  color: #8a958c;
+  font-size: 9px;
+  line-height: 1.4;
+}
+
+.password-strength[data-strength="weak"] .password-strength-check {
+  background: #d94f4b;
+  color: #fff;
+  opacity: 1;
+  transform: scale(1);
+  visibility: visible;
+}
+
+.password-strength[data-strength="weak"] .password-strength-label {
+  color: #c1433f;
+}
+
+.password-strength[data-strength="medium"] .password-strength-check {
+  background: #efc342;
+  color: #55420c;
+  opacity: 1;
+  transform: scale(1);
+  visibility: visible;
+}
+
+.password-strength[data-strength="medium"] .password-strength-label {
+  color: #9a7410;
+}
+
+.password-strength[data-strength="strong"] .password-strength-check {
+  background: #32a36a;
+  color: #fff;
+  opacity: 1;
+  transform: scale(1);
+  visibility: visible;
+}
+
+.password-strength[data-strength="strong"] .password-strength-label {
+  color: #258454;
+}
+

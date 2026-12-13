@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const { Readable } = require('node:stream');
 const test = require('node:test');
 const { api, requestHandler } = require('../server');
@@ -101,10 +102,40 @@ function projectDatabase(initialContent) {
   };
 }
 
-async function callApi(database, method, url, body, userId = 7) {
+async function callApi(database, method, url, body, userId = 7, session = { userId, csrf: 'test-csrf' }) {
   const res = responseRecorder();
-  await api(request(method, url, body, { 'x-csrf-token': 'test-csrf' }), res, { userId, csrf: 'test-csrf' }, url, database);
+  await api(request(method, url, body, { 'x-csrf-token': 'test-csrf' }), res, session, url, database);
   return { ...res, payload: res.body ? JSON.parse(res.body) : null };
+}
+
+function authDatabase(initialPassword = 'original-password') {
+  const salt = 'test-salt-0123456789';
+  const user = {
+    id: 7,
+    name: 'Test User',
+    email: 'user@example.com',
+    workspace: 'Test workspace',
+    password_hash: `${salt}:${crypto.scryptSync(initialPassword, salt, 64).toString('hex')}`
+  };
+  return {
+    user,
+    async execute(sql, values = []) {
+      if (sql.startsWith('SELECT id, password_hash FROM users WHERE id = ?')) {
+        return [user.id === values[0] ? [{ id: user.id, password_hash: user.password_hash }] : []];
+      }
+      if (sql.startsWith('SELECT * FROM users WHERE email = ?')) {
+        return [user.email === values[0] ? [{ ...user }] : []];
+      }
+      if (sql.startsWith('SELECT id FROM users WHERE id = ? AND email = ?')) {
+        return [user.id === values[0] && user.email === values[1] ? [{ id: user.id }] : []];
+      }
+      if (sql.startsWith('UPDATE users SET password_hash = ? WHERE id = ?')) {
+        if (user.id === values[1]) user.password_hash = values[0];
+        return [{ affectedRows: user.id === values[1] ? 1 : 0 }];
+      }
+      throw new Error(`Unexpected SQL in auth test fake: ${sql}`);
+    }
+  };
 }
 
 test('API requests are dispatched through the HTTP request handler', async () => {
@@ -126,6 +157,70 @@ test('database workspace endpoints require authentication and enforce ownership'
   const missingTable = await callApi(database, 'GET', '/api/data/tables/9/rows');
   assert.equal(missingTable.statusCode, 404);
   assert.equal(missingTable.payload.error, 'Table not found.');
+});
+
+test('changing a password requires the current password and updates server credentials', async () => {
+  const database = authDatabase();
+  const unauthenticated = await callApi(database, 'POST', '/api/auth/password', {
+    currentPassword: 'original-password',
+    newPassword: 'replacement-password',
+    confirmPassword: 'replacement-password'
+  }, null);
+  assert.equal(unauthenticated.statusCode, 401);
+
+  const rejected = await callApi(database, 'POST', '/api/auth/password', {
+    currentPassword: 'wrong-password',
+    newPassword: 'replacement-password',
+    confirmPassword: 'replacement-password'
+  });
+  assert.equal(rejected.statusCode, 401);
+  assert.equal(rejected.payload.error, 'Your current password is incorrect.');
+
+  const changed = await callApi(database, 'POST', '/api/auth/password', {
+    currentPassword: 'original-password',
+    newPassword: 'replacement-password',
+    confirmPassword: 'replacement-password'
+  });
+  assert.equal(changed.statusCode, 200);
+
+  const oldLogin = await callApi(database, 'POST', '/api/auth/login', { email: database.user.email, password: 'original-password' }, null);
+  const newLogin = await callApi(database, 'POST', '/api/auth/login', { email: database.user.email, password: 'replacement-password' }, null);
+  assert.equal(oldLogin.statusCode, 401);
+  assert.equal(newLogin.statusCode, 200);
+});
+
+test('password reset requires a valid emailed challenge and replaces credentials', async () => {
+  const database = authDatabase();
+  const missingChallenge = await callApi(database, 'POST', '/api/auth/password-reset/verify', {
+    email: database.user.email,
+    code: '123456',
+    newPassword: 'replacement-password',
+    confirmPassword: 'replacement-password'
+  }, null);
+  assert.equal(missingChallenge.statusCode, 400);
+
+  const session = { userId: null, csrf: 'test-csrf' };
+  const salt = 'reset-test-salt';
+  const code = '123456';
+  session.pendingPasswordReset = {
+    userId: database.user.id,
+    email: database.user.email,
+    codeHash: crypto.createHash('sha256').update(`${salt}:${code}`).digest('hex'),
+    salt,
+    expiresAt: Date.now() + 60_000,
+    attempts: 0
+  };
+  const reset = await callApi(database, 'POST', '/api/auth/password-reset/verify', {
+    email: database.user.email,
+    code,
+    newPassword: 'replacement-password',
+    confirmPassword: 'replacement-password'
+  }, null, session);
+  assert.equal(reset.statusCode, 200);
+  assert.equal(session.pendingPasswordReset, undefined);
+
+  const login = await callApi(database, 'POST', '/api/auth/login', { email: database.user.email, password: 'replacement-password' }, null);
+  assert.equal(login.statusCode, 200);
 });
 
 test('saving a project preserves its sections through authenticated and public loads', async () => {

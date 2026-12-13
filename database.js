@@ -89,6 +89,34 @@ async function initializeSchema(pool) {
       UNIQUE KEY uq_website_database_tables_name (database_id, table_name),
       CONSTRAINT fk_website_database_tables_database FOREIGN KEY (database_id) REFERENCES website_databases(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+    `CREATE TABLE IF NOT EXISTS user_tables (
+      id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      site_id BIGINT UNSIGNED NOT NULL,
+      table_name VARCHAR(100) NOT NULL,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE KEY uq_user_tables_site_name (site_id, table_name),
+      KEY idx_user_tables_site_id (site_id),
+      CONSTRAINT fk_user_tables_site FOREIGN KEY (site_id) REFERENCES projects(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+    `CREATE TABLE IF NOT EXISTS user_columns (
+      id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      table_id INT UNSIGNED NOT NULL,
+      column_name VARCHAR(100) NOT NULL,
+      data_type ENUM('TEXT','NUMBER','BOOLEAN','DATE','IMAGE_URL') NOT NULL,
+      is_required BOOLEAN NOT NULL DEFAULT FALSE,
+      sort_order INT NOT NULL DEFAULT 0,
+      UNIQUE KEY uq_user_columns_table_name (table_id, column_name),
+      CONSTRAINT fk_user_columns_table FOREIGN KEY (table_id) REFERENCES user_tables(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+    `CREATE TABLE IF NOT EXISTS user_rows (
+      id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      table_id INT UNSIGNED NOT NULL,
+      row_data JSON NOT NULL,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      KEY idx_user_rows_table_id (table_id),
+      CONSTRAINT fk_user_rows_table FOREIGN KEY (table_id) REFERENCES user_tables(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
     `CREATE TABLE IF NOT EXISTS activity_logs (
       id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
       user_id BIGINT UNSIGNED NOT NULL,
